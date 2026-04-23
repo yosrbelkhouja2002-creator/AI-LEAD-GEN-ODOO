@@ -5,23 +5,29 @@
     "author": "Yosr Belkhouja",
     'summary': 'Override Leads menu',
     'license': 'LGPL-3',
-    'depends': ['crm',
+
+    'depends': [
+        'crm',
         'sale_crm',
         'sale',
         'account',
         'hr',
-    'crm_lead_code_update'],
+        'crm_lead_code_update',
+        'bus',  
+    ],
+
     'data': [
         'security/ir.model.access.csv',
         'views/crm_lead_views.xml',
-         'views/piste_source_view.xml',
-    'views/opportunity_workflow_view.xml',
-    'views/crm_lead_stage_view.xml',
-    'data/crm_stage_data.xml',
-    'views/crm_menu_override.xml',
-    'views/crm_lead_pistes_view.xml',
-    'views/action_view_pertinence.xml',
+        'views/piste_source_view.xml',
+        'views/opportunity_workflow_view.xml',
+        'views/crm_lead_stage_view.xml',
+        'data/crm_stage_data.xml',
+        'views/crm_menu_override.xml',
+        'views/crm_lead_pistes_view.xml',
+        'views/action_view_pertinence.xml',
     ],
+
     'installable': True,
     'auto_install': False,
 }

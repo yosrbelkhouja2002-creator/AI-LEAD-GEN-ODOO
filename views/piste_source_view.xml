@@ -64,18 +64,15 @@
         <field name="view_mode">graph,pivot</field>
     </record>
 
-    
-
-   
-
     <!-- ============================================== -->
-    <!-- VUE PRINCIPALE AVEC CHATTER                   -->
+    <!-- VUE FORM                                      -->
     <!-- ============================================== -->
     <record id="view_piste_source_form" model="ir.ui.view">
         <field name="name">piste.source.form</field>
         <field name="model">piste.source</field>
         <field name="arch" type="xml">
             <form string="Veille commerciale">
+
                 <header>
                     <button name="action_run_scrape"
                             type="object"
@@ -84,67 +81,97 @@
                 </header>
 
                 <sheet>
-                    <!-- SMART BUTTONS -->
+
+                    <!-- SMART BUTTON - PISTES TROUVÉES UNIQUEMENT -->
                     <div class="oe_button_box" name="button_box">
                         <button name="action_view_crm_leads"
                                 type="object"
                                 class="oe_stat_button"
-                                icon="fa-inbox">
-                            <field name="crm_lead_count"
-                                   widget="statinfo"
-                                   string="Pistes trouvées"/>
+                                icon="fa-star">
+                            <field name="crm_lead_count" widget="statinfo" string="Pistes trouvées"/>
                         </button>
                     </div>
 
                     <!-- TITRE -->
                     <div class="oe_title">
                         <h1>
-                            <field name="name" placeholder="Nom de la veille..."/>
+                            <field name="name"
+                                   placeholder="Ex : Veille GED – Secteur public"/>
                         </h1>
                     </div>
 
-                    <!-- CONFIG -->
-                    <group>
-                        <group>
-                            <field name="search_phrase"
-                                   placeholder="Ex: appels d'offres pour dématérialisation de documents et GED dans le secteur public..."
-                                   colspan="2"/>
-                        </group>
-                        <group>
-                            <field name="geo_zone_region_ids" widget="many2many_tags"/>
-                        </group>
+                    <!-- MODE -->
+                    <group string="Mode de recherche">
+                        <field name="search_mode" widget="radio"/>
                     </group>
 
-                    <!-- PAYS CIBLÉS - PLEINE LARGEUR -->
-                    <group>
-                        <field name="geo_zone_allowed_country_ids" invisible="1"/>
-                        <field name="geo_zones" 
+                    <!-- ===================================================== -->
+                    <!-- CAS 1 : MOTS-CLÉS MANUELS -->
+                    <!-- ===================================================== -->
+                    <group invisible="search_mode != 'keywords'">
+                        <field name="keywords_required_ids"
                                widget="many2many_tags"
                                colspan="2"
-                               domain="[('id', 'in', geo_zone_allowed_country_ids)]"/>
+                               placeholder="Ex : GED, dématérialisation"/>
+                    </group>
+
+                    <!-- ===================================================== -->
+                    <!-- CAS 2 : PHRASE LIBRE -->
+                    <!-- ===================================================== -->
+                    <group invisible="search_mode != 'phrase'" colspan="2">
+
+                        <!-- Champ phrase -->
+                        <field name="search_phrase"
+                               colspan="2"
+                               placeholder="Ex : appels d'offres pour dématérialisation de documents et GED dans le secteur public – collectivités locales"/>
+
+                        <!-- Bouton extraire -->
+                        <div colspan="2" invisible="not search_phrase">
+                           <!-- PAR ça : -->
+<button name="action_extract_keywords" 
+        type="object" 
+        string="Extraire les mots-clés" 
+        class="btn-primary"/>
+                        </div>
+
+                        <!-- Message simple uniquement (pas de stepper) -->
+                        <div colspan="2" 
+                             style="margin: 10px 0; padding: 10px 15px; background-color: #fff3cd; border: 1px solid #ffc107; border-radius: 4px; color: #856404;" 
+                             invisible="not keywords_required_ids">
+                            <i class="fa fa-pencil" style="margin-right: 6px; color: #ffc107;" title="Mots-clés extraits"/>
+                            <b>Mots-clés extraits.</b> Vérifiez-les ci-dessous puis lancez le scraping.
+                        </div>
+
+                        <!-- Champ mots-clés (toujours modifiable, visible dès qu'il y en a) -->
+                        <field name="keywords_required_ids"
+                               widget="many2many_tags"
+                               colspan="2"
+                               invisible="not keywords_required_ids"
+                               placeholder="Mots-clés — ajoutez, modifiez ou supprimez"/>
+
+                    </group>
+
+                    <!-- LOCALISATION -->
+                    <group string="Localisation">
+                        <field name="geo_zone_region_ids" widget="many2many_tags"/>
+                        <field name="geo_zones" widget="many2many_tags"/>
                     </group>
 
                     <!-- NOTEBOOK -->
                     <notebook>
 
-                        <!-- Plateformes -->
                         <page string="Plateformes">
                             <group>
-                                <group>
-                                    <field name="platform_achatpublic"/>
-                                    <field name="platform_francemarches"/>
-                                    <field name="platform_awsolutions"/>
-                                    <field name="platform_doubletrade"/>
-                                </group>
-                                <group>
-                                    <field name="platform_marchespublics"/>
-                                    <field name="platform_marchessecurise"/>
-                                    <field name="platform_boamp"/>
-                                </group>
+                                <field name="platform_achatpublic"/>
+                                <field name="platform_francemarches"/>
+                                <field name="platform_awsolutions"/>
+                                <field name="platform_doubletrade"/>
+                                <field name="platform_marchespublics"/>
+                                <field name="platform_marchessecurise"/>
+                                <field name="platform_boamp"/>
                             </group>
                         </page>
 
-                        <!-- Planification -->
                         <page string="Planification">
                             <group>
                                 <field name="automation_type"/>
@@ -167,10 +194,7 @@
                             </group>
                         </page>
 
-                        <!-- Analyse IA - 5 CRITÈRES AVEC POIDS -->
                         <page string="Analyse IA">
-                            
-                            <!-- TOTAL DES POIDS -->
                             <group>
                                 <group string="Répartition des poids">
                                     <field name="poids_total"
@@ -178,60 +202,45 @@
                                            decoration-success="poids_total == 100"/>
                                 </group>
                             </group>
-
-                            <!-- ALERTES DE VALIDATION -->
                             <div class="alert alert-danger" role="alert"
                                  invisible="poids_total == 100">
-                                <i class="fa fa-exclamation-triangle" title="Erreur"/> 
-                                <b>Total = <field name="poids_total"/>%</b> — 
-                                Veuillez ajuster pour atteindre exactement 100%
+                                <i class="fa fa-exclamation-triangle" title="Attention"/>
+                                <b> Total = <field name="poids_total"/>%</b> —
+                                Ajustez pour atteindre exactement 100%
                             </div>
-
                             <div class="alert alert-success" role="alert"
                                  invisible="poids_total != 100">
-                                <i class="fa fa-check-circle" title="OK"/> 
-                                <b>Total = 100%</b> — Répartition validée
+                                <i class="fa fa-check-circle" title="Validé"/>
+                                <b> Total = 100%</b> — Répartition validée
                             </div>
-
-                            <!-- CRITÈRE 1 -->
                             <group string="1. Savoir-faire / Adéquation métier">
-                                <field name="critere_savoir_desc" colspan="2"/>
-                                <field name="critere_savoir_forte" colspan="2"/>
-                                <field name="critere_savoir_poids"/>
+                                <field name="critere_savoir_desc" colspan="2" string="Description"/>
+                                <field name="critere_savoir_forte" colspan="2" string="Pertinence forte si"/>
+                                <field name="critere_savoir_poids" string="Poids (%)"/>
                             </group>
-                            
-                            <!-- CRITÈRE 2 -->
-                            <group string="2. Potentiel client">
-                                <field name="critere_potentiel_desc" colspan="2"/>
-                                <field name="critere_potentiel_forte" colspan="2"/>
-                                <field name="critere_potentiel_poids"/>
+                            <group string="2. Potentiel client / Récurrence">
+                                <field name="critere_potentiel_desc" colspan="2" string="Description"/>
+                                <field name="critere_potentiel_forte" colspan="2" string="Pertinence forte si"/>
+                                <field name="critere_potentiel_poids" string="Poids (%)"/>
                             </group>
-                            
-                            <!-- CRITÈRE 3 -->
                             <group string="3. Chiffre d'affaires">
-                                <field name="critere_ca_desc" colspan="2"/>
-                                <field name="critere_ca_forte" colspan="2"/>
-                                <field name="critere_ca_poids"/>
+                                <field name="critere_ca_desc" colspan="2" string="Description"/>
+                                <field name="critere_ca_forte" colspan="2" string="Pertinence forte si"/>
+                                <field name="critere_ca_poids" string="Poids (%)"/>
                             </group>
-                            
-                            <!-- CRITÈRE 4 -->
-                            <group string="4. Durée du projet / Récurrence">
-                                <field name="critere_duree_desc" colspan="2"/>
-                                <field name="critere_duree_forte" colspan="2"/>
-                                <field name="critere_duree_poids"/>
+                            <group string="4. Durée du projet">
+                                <field name="critere_duree_desc" colspan="2" string="Description"/>
+                                <field name="critere_duree_forte" colspan="2" string="Pertinence forte si"/>
+                                <field name="critere_duree_poids" string="Poids (%)"/>
                             </group>
-                            
-                            <!-- CRITÈRE 5 -->
                             <group string="5. Délai de réponse">
-                                <field name="critere_delai_desc" colspan="2"/>
-                                <field name="critere_delai_forte" colspan="2"/>
-                                <field name="critere_delai_poids"/>
+                                <field name="critere_delai_desc" colspan="2" string="Description"/>
+                                <field name="critere_delai_forte" colspan="2" string="Pertinence forte si"/>
+                                <field name="critere_delai_poids" string="Poids (%)"/>
                             </group>
-
                         </page>
 
-                        <!-- Informations -->
-                        <page string="information supplémentaire">
+                        <page string="Information supplémentaire">
                             <group>
                                 <group>
                                     <separator string="Notifications" colspan="2"/>
@@ -252,14 +261,18 @@
                                     <separator string="Client" colspan="2"/>
                                     <field name="client_pme"/>
                                     <field name="client_large"/>
+                                    <separator string="Métadonnées" colspan="2"/>
+                                    <field name="active"/>
+                                    <field name="description" colspan="2"/>
                                 </group>
                             </group>
                         </page>
 
                     </notebook>
+
                 </sheet>
 
-                <!-- 🔴 CHATTER : Zone de messages et activités -->
+                <!-- CHATTER -->
                 <div class="oe_chatter">
                     <field name="message_follower_ids" widget="mail_followers"/>
                     <field name="activity_ids" widget="mail_activity"/>
@@ -267,6 +280,23 @@
                 </div>
 
             </form>
+        </field>
+    </record>
+
+    <!-- ============================================== -->
+    <!-- VUE TREE                                      -->
+    <!-- ============================================== -->
+    <record id="view_piste_source_tree" model="ir.ui.view">
+        <field name="name">piste.source.tree</field>
+        <field name="model">piste.source</field>
+        <field name="arch" type="xml">
+            <tree string="Veilles commerciales">
+                <field name="name"/>
+                <field name="search_mode"/>
+                <field name="crm_lead_count" string="Pistes"/>
+                <field name="last_search_date"/>
+                <field name="active" invisible="1"/>
+            </tree>
         </field>
     </record>
 

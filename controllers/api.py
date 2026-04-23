@@ -224,7 +224,7 @@ class CRMAPI(http.Controller):
                         'date_deadline': item.get('date_deadline'),
                         'description': item.get('description'),
                         'Mode_de_livraison': item.get('Mode_de_livraison'),
-                        'source_id': item.get('source_id'),
+                         'piste_source_id': piste_source_id,
                         'piste_source_id': piste_source_id,
                     }
 

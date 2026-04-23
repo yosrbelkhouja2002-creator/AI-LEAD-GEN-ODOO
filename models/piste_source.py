@@ -1,4 +1,12 @@
 # -*- coding: utf-8 -*-
+# =============================================================================
+# Module : crm_menu_override
+# Fichier : models/piste_source.py
+# Description : Veille commerciale — mots-clés manuels ET/OU phrase libre (LLM)
+#               La phrase libre génère automatiquement les mots-clés via N8N/LLM.
+#               Le commercial modifie directement les mots-clés — pas de bouton validation.
+# =============================================================================
+
 from odoo import models, fields, api
 from odoo.exceptions import ValidationError
 import re
@@ -20,6 +28,12 @@ REGION_COUNTRIES = {
 }
 
 EMAIL_REGEX = re.compile(r'^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$')
+
+
+class PisteKeyword(models.Model):
+    _name = 'piste.keyword'
+    _description = 'Mot-clé de veille'
+    name = fields.Char(string="Mot-clé", required=True)
 
 
 class PisteRegion(models.Model):
@@ -58,24 +72,152 @@ class PisteSource(models.Model):
     name = fields.Char(string="Nom de la veille", required=True)
     description = fields.Text(string="Description / Notes")
     active = fields.Boolean(string="Actif", default=True)
-    scrape_in_progress = fields.Boolean(string="Scraping en cours", default=False)
+    
+    # =========================================================================
+    # ÉTAT SCRAPING (Temps réel) - CORRIGÉ : DANS LA CLASSE PisteSource
+    # =========================================================================
+    is_scraping = fields.Boolean(string="Scraping en cours", default=False)
+    scrape_in_progress = fields.Boolean(string="Scraping en cours (legacy)", default=False)
 
     # =========================================================================
-    # PHRASE DE RECHERCHE
+    # RECHERCHE — PHRASE LIBRE + MOTS-CLÉS
     # =========================================================================
-    search_phrase = fields.Text(
-        string="Phrase de recherche",
-        help="Décrivez en langage naturel ce que vous cherchez. "
-             "Le LLM dans N8N extraira automatiquement les mots-clés pertinents."
+
+    search_mode = fields.Selection(
+        [
+            ('keywords', 'Mots-clés manuels'),
+            ('phrase',   'Phrase '),
+        ],
+        string="Mode de recherche",
+        required=True,
+        default='keywords',
+        help=(
+            "Mots-clés manuels : saisissez directement vos mots-clés.\n"
+            "Phrase libre : décrivez votre besoin en langage naturel, "
+            "le LLM proposera les mots-clés correspondants."
+        ),
     )
 
-    @api.constrains('search_phrase')
-    def _check_search_phrase(self):
+    search_phrase = fields.Text(
+        string="Phrase de recherche",
+        help=(
+            "Décrivez en langage naturel ce que vous cherchez. "
+            "Cliquez sur 'Extraire les mots-clés' pour que le LLM "
+            "remplisse automatiquement les mots-clés ci-dessous."
+        ),
+    )
+
+    # Mots-clés : alimentés manuellement OU automatiquement via le LLM
+    keywords_required_ids = fields.Many2many(
+        'piste.keyword',
+        string="Mots-clés",
+        help=(
+            "Mots-clés utilisés pour le scraping. "
+            "Peuvent être saisis manuellement ou extraits depuis la phrase de recherche."
+        ),
+    )
+
+    @api.constrains('keywords_required_ids', 'search_mode', 'search_phrase')
+    def _check_search_config(self):
         for rec in self:
-            if not rec.search_phrase or not rec.search_phrase.strip():
+            if rec.search_mode == 'keywords' and not rec.keywords_required_ids:
                 raise ValidationError(
-                    "Veuillez renseigner une phrase de recherche pour démarrer la veille."
+                    "Veuillez renseigner au moins un mot-clé pour démarrer la veille."
                 )
+            if rec.search_mode == 'phrase' and not rec.search_phrase:
+                raise ValidationError(
+                    "Veuillez renseigner une phrase de recherche."
+                )
+
+    # =========================================================================
+    # ACTION : EXTRACTION LLM DES MOTS-CLÉS DEPUIS LA PHRASE
+    # =========================================================================
+    def action_extract_keywords(self):
+        """
+        Appelle le webhook N8N dédié à l'extraction de mots-clés.
+        N8N appelle le LLM, retourne {"keywords": ["GED", "dématérialisation", ...]},
+        et Odoo les enregistre dans keywords_required_ids.
+        """
+        self.ensure_one()
+
+        if not self.search_phrase or not self.search_phrase.strip():
+            raise ValidationError(
+                "Veuillez d'abord saisir une phrase de recherche avant d'extraire les mots-clés."
+            )
+
+        # URL webhook mise à jour
+        n8n_extract_url = "http://localhost:5678/webhook/770cdad1-0e38-4fbc-b54f-8d0a394961e2"
+
+        try:
+            response = requests.post(
+                n8n_extract_url,
+                headers={'Content-Type': 'application/json'},
+                json={'source_id': self.id, 'search_phrase': self.search_phrase},
+                timeout=30,
+            )
+            response.raise_for_status()
+            resp_json = response.json()
+
+        except requests.exceptions.ConnectionError:
+            raise ValidationError(
+                f"Impossible de contacter N8N pour l'extraction.\n"
+                f"Vérifiez que N8N est démarré à : {n8n_extract_url}"
+            )
+        except requests.exceptions.Timeout:
+            raise ValidationError("Timeout : le LLM n'a pas répondu à temps (30s).")
+        except requests.exceptions.RequestException as e:
+            raise ValidationError(f"Erreur réseau : {str(e)}")
+        except json.JSONDecodeError:
+            raise ValidationError(
+                f"Réponse N8N invalide (non-JSON) :\n{response.text[:300]}"
+            )
+
+        # N8N doit retourner : {"keywords": ["GED", "dématérialisation", "collectivité"]}
+        raw_keywords = resp_json.get('keywords', [])
+        if not raw_keywords or not isinstance(raw_keywords, list):
+            raise ValidationError(
+                "N8N n'a retourné aucun mot-clé.\n"
+                "Vérifiez le workflow d'extraction et réessayez."
+            )
+
+        # Création ou récupération des enregistrements piste.keyword
+        keyword_ids = []
+        for kw_name in raw_keywords:
+            kw_name = kw_name.strip()
+            if not kw_name:
+                continue
+            existing = self.env['piste.keyword'].search([('name', '=ilike', kw_name)], limit=1)
+            if existing:
+                keyword_ids.append(existing.id)
+            else:
+                new_kw = self.env['piste.keyword'].create({'name': kw_name})
+                keyword_ids.append(new_kw.id)
+
+        self.write({
+            'keywords_required_ids': [(6, 0, keyword_ids)],
+        })
+
+                # ... tout votre code existant reste identique ...
+        
+        self.message_post(
+            body=markupsafe.Markup(
+                f"<b>Mots-clés extraits par le LLM</b><br/>"
+                f"Phrase : <i>{self.search_phrase}</i><br/>"
+                f"Mots-clés proposés : <b>{', '.join(raw_keywords)}</b><br/>"
+                f"<i>Vérifiez et ajustez si besoin, puis lancez le scraping.</i>"
+            ),
+            message_type='notification',
+            subtype_xmlid='mail.mt_note',
+        )
+
+        # 🔥 REMPLACER CE RETURN :
+        return {
+            'type': 'ir.actions.act_window',
+            'res_model': 'piste.source',
+            'res_id': self.id,
+            'view_mode': 'form',
+            'target': 'current',  # Remplace la vue actuelle sans popup
+        }
 
     # =========================================================================
     # CONFIGURATION LLM - 5 CRITÈRES AVEC POIDS (TOTAL = 100%)
@@ -86,47 +228,52 @@ class PisteSource(models.Model):
         store=False,
     )
 
-    critere_savoir_desc = fields.Text(string="Description")
-    critere_savoir_forte = fields.Char(string="Pertinence forte si")
-    critere_savoir_poids = fields.Integer(string="Poids (%)", default=20)
+    # 1. Savoir-faire / Adéquation métier
+    critere_savoir_desc    = fields.Text()
+    critere_savoir_forte   = fields.Char()
+    critere_savoir_poids   = fields.Integer(default=20)
 
-    critere_potentiel_desc = fields.Text(string="Description")
-    critere_potentiel_forte = fields.Char(string="Pertinence forte si")
-    critere_potentiel_poids = fields.Integer(string="Poids (%)", default=20)
+    # 2. Potentiel client / Récurrence
+    critere_potentiel_desc  = fields.Text()
+    critere_potentiel_forte = fields.Char()
+    critere_potentiel_poids = fields.Integer(default=20)
 
-    critere_ca_desc = fields.Text(string="Description")
-    critere_ca_forte = fields.Char(string="Pertinence forte si")
-    critere_ca_poids = fields.Integer(string="Poids (%)", default=20)
+    # 3. Chiffre d'affaires
+    critere_ca_desc   = fields.Text()
+    critere_ca_forte  = fields.Char()
+    critere_ca_poids  = fields.Integer(default=20)
 
-    critere_duree_desc = fields.Text(string="Description")
-    critere_duree_forte = fields.Char(string="Pertinence forte si")
-    critere_duree_poids = fields.Integer(string="Poids (%)", default=20)
+    # 4. Durée du projet
+    critere_duree_desc  = fields.Text()
+    critere_duree_forte = fields.Char()
+    critere_duree_poids = fields.Integer(default=20)
 
-    critere_delai_desc = fields.Text(string="Description")
-    critere_delai_forte = fields.Char(string="Pertinence forte si")
-    critere_delai_poids = fields.Integer(string="Poids (%)", default=20)
+    # 5. Délai de réponse
+    critere_delai_desc  = fields.Text()
+    critere_delai_forte = fields.Char()
+    critere_delai_poids = fields.Integer(default=20)
 
     # =========================================================================
     # PLATEFORMES
     # =========================================================================
-    platform_achatpublic = fields.Boolean(string="Achatpublic")
-    platform_francemarches = fields.Boolean(string="France Marchés")
-    platform_awsolutions = fields.Boolean(string="AW Solutions")
-    platform_doubletrade = fields.Boolean(string="DoubleTrade")
-    platform_marchespublics = fields.Boolean(string="MarchesPublics")
+    platform_achatpublic     = fields.Boolean(string="Achatpublic")
+    platform_francemarches   = fields.Boolean(string="France Marchés")
+    platform_awsolutions     = fields.Boolean(string="AW Solutions")
+    platform_doubletrade     = fields.Boolean(string="DoubleTrade")
+    platform_marchespublics  = fields.Boolean(string="MarchesPublics")
     platform_marchessecurise = fields.Boolean(string="Marchés Sécurisés")
-    platform_boamp = fields.Boolean(string="BOAMP")
+    platform_boamp           = fields.Boolean(string="BOAMP")
 
     # =========================================================================
     # CRITÈRES COMMERCIAUX
     # =========================================================================
-    budget_min = fields.Integer(string="Budget minimum (€)")
-    budget_max = fields.Integer(string="Budget maximum (€)")
-    duration_short = fields.Boolean(string="Court terme (< 3 mois)")
+    budget_min      = fields.Integer(string="Budget minimum (€)")
+    budget_max      = fields.Integer(string="Budget maximum (€)")
+    duration_short  = fields.Boolean(string="Court terme (< 3 mois)")
     duration_medium = fields.Boolean(string="Moyen terme (3-6 mois)")
-    duration_long = fields.Boolean(string="Long terme (6+ mois)")
-    client_pme = fields.Boolean(string="PME / Startups")
-    client_large = fields.Boolean(string="Grande entreprise")
+    duration_long   = fields.Boolean(string="Long terme (6+ mois)")
+    client_pme      = fields.Boolean(string="PME / Startups")
+    client_large    = fields.Boolean(string="Grande entreprise")
 
     # =========================================================================
     # LOCALISATION
@@ -203,8 +350,7 @@ class PisteSource(models.Model):
             if total != 100:
                 raise ValidationError(
                     f"Le total des poids doit être exactement 100%.\n"
-                    f"Actuellement : {total}%\n\n"
-                    f"Veuillez ajuster vos 5 critères."
+                    f"Actuellement : {total}%\n\nVeuillez ajuster vos 5 critères."
                 )
 
     # =========================================================================
@@ -218,7 +364,7 @@ class PisteSource(models.Model):
         ('daily', 'Chaque jour'), ('weekly', 'Chaque semaine'), ('custom', 'Personnalisée'),
     ], string="Fréquence")
     auto_date_start = fields.Date(string="Date de début")
-    auto_date_end = fields.Date(string="Date de fin")
+    auto_date_end   = fields.Date(string="Date de fin")
     auto_time = fields.Selection([
         (f'{h:02d}:00', f'{h:02d}:00') for h in range(24)
     ], string="Heure", default='08:00')
@@ -230,16 +376,24 @@ class PisteSource(models.Model):
     # =========================================================================
     # NOTIFICATIONS
     # =========================================================================
-    notify_odoo = fields.Boolean(string="Notification Odoo", default=True)
-    notify_email = fields.Boolean(string="Notification email", default=False)
+    notify_odoo      = fields.Boolean(string="Notification Odoo", default=True)
+    notify_email     = fields.Boolean(string="Notification email", default=False)
     notify_email_ids = fields.Many2many('piste.email', string="Destinataires")
 
     # =========================================================================
-    # COMPTEURS
+    # COMPTEURS & SMART BUTTONS
     # =========================================================================
-    offer_ids = fields.One2many('piste.offer', 'source_id', string='Offres')
-    offer_count = fields.Integer(compute='_compute_offer_count', store=True)
-    crm_lead_count = fields.Integer(compute='_compute_crm_lead_count')
+    offer_ids        = fields.One2many('piste.offer', 'source_id', string='Offres')
+    offer_count      = fields.Integer(
+        string="Nombre d'offres",
+        compute='_compute_offer_count',
+        store=True
+    )
+    crm_lead_count   = fields.Integer(
+        string="Pistes trouvées",
+        compute='_compute_crm_lead_count',
+        store=False
+    )
     last_search_date = fields.Datetime(string="Dernière recherche")
 
     @api.depends('offer_ids')
@@ -320,15 +474,19 @@ class PisteSource(models.Model):
                 _logger.warning("Impossible de désactiver le cron '%s' : %s", self._cron_name(), str(e))
 
     def _disable_orphan_cron(self):
+        """Désactive les crons orphelins liés à cette source"""
         try:
-            self.env.cr.execute(
-                "UPDATE ir_cron SET active = false WHERE code LIKE %s",
-                (f"%model.browse({self.id})%",)
-            )
-            _logger.info("Cron(s) orphelin(s) désactivé(s) pour piste.source ID %s", self.id)
+            # En Odoo 17, le code est dans ir_act_server, pas ir_cron directement
+            # On cherche par le nom du cron qui contient l'ID
+            cron_name_pattern = f"%[{self.id}]%"
+            crons = self.env['ir.cron'].sudo().search([
+                ('name', 'like', cron_name_pattern)
+            ])
+            if crons:
+                crons.write({'active': False})
+                _logger.info("Cron(s) orphelin(s) désactivé(s) pour piste.source ID %s", self.id)
         except Exception as e:
             _logger.warning("Impossible de désactiver les crons orphelins ID %s : %s", self.id, str(e))
-
     # =========================================================================
     # OVERRIDES
     # =========================================================================
@@ -339,9 +497,11 @@ class PisteSource(models.Model):
 
     def write(self, vals):
         res = super().write(vals)
-        planning_fields = {'automation_type', 'auto_frequency', 'auto_date_start',
-                           'auto_date_end', 'auto_time', 'custom_interval',
-                           'custom_interval_unit', 'name'}
+        planning_fields = {
+            'automation_type', 'auto_frequency', 'auto_date_start',
+            'auto_date_end', 'auto_time', 'custom_interval',
+            'custom_interval_unit', 'name',
+        }
         if planning_fields.intersection(vals.keys()):
             for rec in self:
                 rec._create_or_update_cron()
@@ -353,86 +513,99 @@ class PisteSource(models.Model):
         return super().unlink()
 
     # =========================================================================
-    # SCRAPING N8N
+    # SCRAPING N8N - CORRIGÉ AVEC GESTION TEMPS RÉEL
     # =========================================================================
     def action_run_scrape(self):
+        """
+        Lance le scraping N8N avec indication temps réel.
+        """
         self.ensure_one()
+        
+        # 🔥 MARQUER COMME EN COURS (début)
+        self.sudo().write({'is_scraping': True, 'scrape_in_progress': True})
 
+        # GARDE 1 : enregistrement supprimé
         if not self.exists():
-            _logger.warning("piste.source(%s) n'existe plus en base — cron orphelin désactivé", self.id)
+            _logger.warning("piste.source(%s) n'existe plus — cron orphelin désactivé", self.id)
             self._disable_orphan_cron()
+            self.sudo().write({'is_scraping': False, 'scrape_in_progress': False})
             return
 
-        if self.scrape_in_progress:
+        # GARDE 2 : scraping déjà en cours
+        if self.scrape_in_progress and not self.is_scraping:  # État incohérent
             _logger.warning("Scraping déjà en cours pour %s", self.name)
             if self.notify_odoo:
                 self.message_post(
                     body=markupsafe.Markup(
-                        "<b>Scraping ignoré</b> — Un scraping est déjà en cours pour cette veille.<br/>"
-                        "Veuillez attendre la fin avant de relancer."
+                        "<b>Scraping ignoré</b> — Un scraping est déjà en cours pour cette veille."
                     ),
                     message_type='notification', subtype_xmlid='mail.mt_note',
                 )
+            self.sudo().write({'is_scraping': False, 'scrape_in_progress': False})
             return
 
+        # GARDE 3 : date de fin dépassée
         if self.automation_type == 'auto' and self.auto_date_end and date.today() > self.auto_date_end:
-            _logger.info("Date de fin dépassée pour '%s' — cron désactivé", self.name)
             if self.notify_odoo:
                 self.message_post(
                     body=markupsafe.Markup(
-                        f"<b>Veille terminée</b> — La date de fin (<b>{self.auto_date_end}</b>) est dépassée.<br/>"
-                        f"La planification automatique a été désactivée."
+                        f"<b>Veille terminée</b> — Date de fin dépassée (<b>{self.auto_date_end}</b>)."
                     ),
                     message_type='notification', subtype_xmlid='mail.mt_note',
                 )
             self._delete_cron()
+            self.sudo().write({'is_scraping': False, 'scrape_in_progress': False})
             return
 
-        if not self.search_phrase or not self.search_phrase.strip():
-            _logger.error("Aucune phrase de recherche pour la veille '%s'", self.name)
+        # GARDE 4 : pas de mots-clés (SEULE VÉRIFICATION NÉCESSAIRE)
+        if not self.keywords_required_ids:
             if self.notify_odoo:
                 self.message_post(
                     body=markupsafe.Markup(
-                        "<b>Scraping annulé</b> — Aucune phrase de recherche configurée.<br/>"
-                        "Ajoutez une phrase de recherche pour démarrer."
+                        "<b>Scraping annulé</b> — Aucun mot-clé configuré.<br/>"
+                        "Saisissez des mots-clés manuellement <b>ou</b> renseignez une phrase "
+                        "et cliquez sur <b>Extraire les mots-clés</b>."
                     ),
                     message_type='notification', subtype_xmlid='mail.mt_note',
                 )
+            self.sudo().write({'is_scraping': False, 'scrape_in_progress': False})
             return
 
+        # GARDE 5 : aucune plateforme
         plateformes_actives = [
             label for label, actif in {
-                'Achatpublic': self.platform_achatpublic,
-                'France Marchés': self.platform_francemarches,
-                'AW Solutions': self.platform_awsolutions,
-                'DoubleTrade': self.platform_doubletrade,
-                'MarchesPublics': self.platform_marchespublics,
+                'Achatpublic':       self.platform_achatpublic,
+                'France Marchés':    self.platform_francemarches,
+                'AW Solutions':      self.platform_awsolutions,
+                'DoubleTrade':       self.platform_doubletrade,
+                'MarchesPublics':    self.platform_marchespublics,
                 'Marchés Sécurisés': self.platform_marchessecurise,
-                'BOAMP': self.platform_boamp,
+                'BOAMP':             self.platform_boamp,
             }.items() if actif
         ]
-
         if not plateformes_actives:
-            _logger.warning("Aucune plateforme activée pour '%s'", self.name)
             if self.notify_odoo:
                 self.message_post(
                     body=markupsafe.Markup(
-                        "<b>Scraping annulé</b> — Aucune plateforme sélectionnée.<br/>"
-                        "Activez au moins une plateforme dans l'onglet <b>Plateformes</b>."
+                        "<b>Scraping annulé</b> — Aucune plateforme sélectionnée."
                     ),
                     message_type='notification', subtype_xmlid='mail.mt_note',
                 )
+            self.sudo().write({'is_scraping': False, 'scrape_in_progress': False})
             return
 
+        # ── Préparation ──────────────────────────────────────────────────────
         n8n_webhook_url = "http://localhost:5678/webhook-test/piste-run"
-        phrase_recherche = self.search_phrase or ''
+        mots_cles = ', '.join(self.keywords_required_ids.mapped('name'))
 
         if self.notify_odoo:
             self.message_post(
                 body=markupsafe.Markup(
                     f"<b>Scraping démarré</b><br/>"
-                    f"Phrase de recherche : <b>{phrase_recherche}</b><br/>"
-                    f"Plateformes : <b>{', '.join(plateformes_actives)}</b>"
+                    f"Mode : <b>{'Phrase libre' if self.search_mode == 'phrase' else 'Mots-clés manuels'}</b><br/>"
+                    + (f"Phrase : <i>{self.search_phrase}</i><br/>" if self.search_phrase else "")
+                    + f"Mots-clés : <b>{mots_cles}</b><br/>"
+                    + f"Plateformes : <b>{', '.join(plateformes_actives)}</b>"
                 ),
                 message_type='notification', subtype_xmlid='mail.mt_note',
             )
@@ -444,19 +617,16 @@ class PisteSource(models.Model):
             self.critere_duree_poids or 0,
             self.critere_delai_poids or 0,
         ]
-
         criteres_config = [
-            (1, 'Savoir-faire / Adéquation métier', self.critere_savoir_desc, self.critere_savoir_forte, poids_list[0]),
-            (2, 'Potentiel client / Récurrence', self.critere_potentiel_desc, self.critere_potentiel_forte, poids_list[1]),
-            (3, "Chiffre d'affaires", self.critere_ca_desc, self.critere_ca_forte, poids_list[2]),
-            (4, 'Durée du projet', self.critere_duree_desc, self.critere_duree_forte, poids_list[3]),
-            (5, 'Délai de réponse', self.critere_delai_desc, self.critere_delai_forte, poids_list[4]),
+            (1, 'Savoir-faire / Adéquation métier',  self.critere_savoir_desc,    self.critere_savoir_forte,    poids_list[0]),
+            (2, 'Potentiel client / Récurrence',      self.critere_potentiel_desc, self.critere_potentiel_forte, poids_list[1]),
+            (3, "Chiffre d'affaires",                 self.critere_ca_desc,        self.critere_ca_forte,        poids_list[2]),
+            (4, 'Durée du projet',                    self.critere_duree_desc,     self.critere_duree_forte,     poids_list[3]),
+            (5, 'Délai de réponse',                   self.critere_delai_desc,     self.critere_delai_forte,     poids_list[4]),
         ]
-
         criteres_ia = [
             {
-                'numero': num,
-                'nom': nom,
+                'numero': num, 'nom': nom,
                 'description': desc or '',
                 'pertinence_forte_si': forte or '',
                 'poids_pourcent': poids,
@@ -464,66 +634,71 @@ class PisteSource(models.Model):
             for num, nom, desc, forte, poids in criteres_config if desc or forte
         ]
 
+        # ── Payload — rétrocompatible avec le workflow N8N existant ──────────
         payload = {
             'id': self.id,
             'name': self.name,
-            'search_phrase': self.search_phrase,
+            # Toujours présent — mots-clés (manuels ou extraits par LLM)
+            'keywords_required': self.keywords_required_ids.mapped('name'),
+            # Phrase disponible pour le contexte LLM côté N8N
+            'search_phrase': self.search_phrase or '',
+            'search_mode': self.search_mode,
             'platforms': {
-                'achatpublic': self.platform_achatpublic,
-                'francemarches': self.platform_francemarches,
-                'awsolutions': self.platform_awsolutions,
-                'doubletrade': self.platform_doubletrade,
-                'marchespublics': self.platform_marchespublics,
+                'achatpublic':     self.platform_achatpublic,
+                'francemarches':   self.platform_francemarches,
+                'awsolutions':     self.platform_awsolutions,
+                'doubletrade':     self.platform_doubletrade,
+                'marchespublics':  self.platform_marchespublics,
                 'marchessecurise': self.platform_marchessecurise,
-                'boamp': self.platform_boamp,
+                'boamp':           self.platform_boamp,
             },
             'budget_min': self.budget_min,
             'budget_max': self.budget_max,
-            'geo_zones': [c.code for c in self.geo_zones],
+            'geo_zones':   [c.code for c in self.geo_zones],
             'geo_regions': [r.name for r in self.geo_zone_region_ids],
             'automation': {
-                'type': self.automation_type,
-                'frequency': self.auto_frequency,
+                'type':       self.automation_type,
+                'frequency':  self.auto_frequency,
                 'date_start': str(self.auto_date_start) if self.auto_date_start else None,
-                'date_end': str(self.auto_date_end) if self.auto_date_end else None,
-                'time': self.auto_time,
+                'date_end':   str(self.auto_date_end)   if self.auto_date_end   else None,
+                'time':       self.auto_time,
             },
             'notifications': {
-                'odoo': self.notify_odoo,
-                'email': self.notify_email,
+                'odoo':        self.notify_odoo,
+                'email':       self.notify_email,
                 'emails_list': [e.email for e in self.notify_email_ids],
             },
             'filtres': {
-                'duration_short': self.duration_short,
+                'duration_short':  self.duration_short,
                 'duration_medium': self.duration_medium,
-                'duration_long': self.duration_long,
-                'client_pme': self.client_pme,
-                'client_large': self.client_large,
+                'duration_long':   self.duration_long,
+                'client_pme':      self.client_pme,
+                'client_large':    self.client_large,
             },
             'config_ia': {
-                'criteres': criteres_ia,
+                'criteres':    criteres_ia,
                 'poids_total': sum(poids_list),
             } if criteres_ia else None,
             'meta': {
                 'description': self.description or '',
-                'creator_id': self.create_uid.id if self.create_uid else None,
-            }
+                'creator_id':  self.create_uid.id if self.create_uid else None,
+            },
         }
 
-        self.sudo().write({'scrape_in_progress': True, 'last_search_date': datetime.now()})
+        self.sudo().write({'last_search_date': datetime.now()})
 
         try:
             response = requests.post(
                 n8n_webhook_url,
                 headers={'Content-Type': 'application/json'},
                 json=payload,
-                timeout=15
+                timeout=15,
             )
-            _logger.info("Scrape envoyé : %s → HTTP %s | Response: %s",
-                         self.name, response.status_code, response.text[:500])
+            _logger.info("Scrape envoyé : %s → HTTP %s | %s",
+                         self.name, response.status_code, response.text[:300])
 
             if response.status_code >= 400:
-                error_detail = response.text[:500] if response.text else "Aucun détail"
+                error_detail = response.text[:500] or "Aucun détail"
                 if self.notify_odoo:
                     self.message_post(
                         body=markupsafe.Markup(
@@ -534,10 +709,10 @@ class PisteSource(models.Model):
                     )
                 return
 
-            if not response.text or response.text.strip() == '':
+            if not response.text or not response.text.strip():
                 if self.notify_odoo:
                     self.message_post(
-                        body=markupsafe.Markup("<b>Réponse N8N vide</b><br/>Vérifiez votre workflow N8N."),
+                        body=markupsafe.Markup("<b>Réponse N8N vide</b> — Vérifiez votre workflow."),
                         message_type='notification', subtype_xmlid='mail.mt_note',
                     )
                 return
@@ -545,12 +720,10 @@ class PisteSource(models.Model):
             try:
                 resp_json = response.json()
             except json.JSONDecodeError:
-                _logger.error("Réponse N8N non-JSON : %s", response.text[:500])
                 if self.notify_odoo:
                     self.message_post(
                         body=markupsafe.Markup(
-                            f"<b>Erreur de format</b><br/>N8N n'a pas renvoyé du JSON valide.<br/>"
-                            f"<pre>{response.text[:500]}</pre>"
+                            f"<b>Réponse N8N non-JSON</b><br/><pre>{response.text[:500]}</pre>"
                         ),
                         message_type='notification', subtype_xmlid='mail.mt_note',
                     )
@@ -560,7 +733,7 @@ class PisteSource(models.Model):
                 error_msg = resp_json.get('message', resp_json.get('error', 'Erreur inconnue'))
                 if self.notify_odoo:
                     self.message_post(
-                        body=markupsafe.Markup(f"<b>Erreur dans le workflow N8N</b><br/>{error_msg}"),
+                        body=markupsafe.Markup(f"<b>Erreur workflow N8N</b><br/>{error_msg}"),
                         message_type='notification', subtype_xmlid='mail.mt_note',
                     )
                 return
@@ -569,25 +742,25 @@ class PisteSource(models.Model):
                 if self.notify_odoo:
                     self.message_post(
                         body=markupsafe.Markup(
-                            f"<b>Scraping lancé avec succès</b><br/>"
-                            f"Le workflow N8N a démarré en arrière-plan.<br/>"
-                            f"Phrase : <b>{phrase_recherche}</b><br/>"
+                            f"<b>Scraping lancé en arrière-plan</b><br/>"
+                            f"Mots-clés : <b>{mots_cles}</b><br/>"
                             f"Plateformes : <b>{', '.join(plateformes_actives)}</b><br/>"
                             f"<i>Les résultats seront disponibles une fois le traitement terminé.</i>"
                         ),
                         message_type='notification', subtype_xmlid='mail.mt_note',
                     )
+                # 🔥 NE PAS ARRÊTER is_scraping ici — attendre la réponse de n8n
                 return
 
-            nb_offres = resp_json.get('total_found', resp_json.get('count', None))
-            nb_filtrees = resp_json.get('filtered_out', resp_json.get('filtered_count', None))
-            nb_leads = resp_json.get('leads_created', resp_json.get('created_count', None))
+            nb_offres   = resp_json.get('total_found',   resp_json.get('count',          None))
+            nb_filtrees = resp_json.get('filtered_out',  resp_json.get('filtered_count', None))
+            nb_leads    = resp_json.get('leads_created', resp_json.get('created_count',  None))
 
             if nb_offres is None and nb_leads is None:
                 if self.notify_odoo:
                     self.message_post(
                         body=markupsafe.Markup(
-                            "<b>Réponse N8N incomplète</b><br/>"
+                            f"<b>Réponse N8N incomplète</b><br/>"
                             f"<pre>{json.dumps(resp_json, indent=2)[:500]}</pre>"
                         ),
                         message_type='notification', subtype_xmlid='mail.mt_note',
@@ -597,10 +770,10 @@ class PisteSource(models.Model):
             if self.notify_odoo:
                 self.message_post(
                     body=markupsafe.Markup(
-                        f"<b>Scraping terminé avec succès</b><br/>"
+                        f"<b>Scraping terminé</b><br/>"
                         f"Offres trouvées : <b>{nb_offres if nb_offres is not None else 'N/A'}</b><br/>"
-                        f"Filtrées (hors critères) : <b>{nb_filtrees if nb_filtrees is not None else 'N/A'}</b><br/>"
-                        f"Leads créés dans le CRM : <b>{nb_leads if nb_leads is not None else 'N/A'}</b>"
+                        f"Filtrées : <b>{nb_filtrees if nb_filtrees is not None else 'N/A'}</b><br/>"
+                        f"Leads créés : <b>{nb_leads if nb_leads is not None else 'N/A'}</b>"
                     ),
                     message_type='notification', subtype_xmlid='mail.mt_note',
                 )
@@ -608,8 +781,8 @@ class PisteSource(models.Model):
             if nb_leads == 0 and self.notify_odoo:
                 self.message_post(
                     body=markupsafe.Markup(
-                        f"<b>Aucune offre trouvée</b> pour : {phrase_recherche}<br/>"
-                        f"Vérifiez vos critères ou modifiez votre phrase de recherche."
+                        f"<b>Aucun lead créé</b> pour les mots-clés : {mots_cles}<br/>"
+                        f"Vérifiez vos critères ou élargissez votre recherche."
                     ),
                     message_type='notification', subtype_xmlid='mail.mt_note',
                 )
@@ -619,10 +792,10 @@ class PisteSource(models.Model):
                 self.env['mail.mail'].sudo().create({
                     'subject': f'[Veille] {self.name} – terminée',
                     'body_html': (
-                        f'<p>La veille <b>{self.name}</b> s\'est terminée avec succès.</p>'
-                        f'<p>Phrase de recherche : {phrase_recherche}</p>'
+                        f'<p>La veille <b>{self.name}</b> s\'est terminée.</p>'
+                        f'<p>Mots-clés : {mots_cles}</p>'
                         f'<p>Plateformes : {", ".join(plateformes_actives)}</p>'
-                        f'<p>Résultats : {nb_offres} offres trouvées, {nb_leads} leads créés</p>'
+                        f'<p>Résultats : {nb_offres} offres, {nb_leads} leads créés</p>'
                     ),
                     'email_to': emails,
                 }).send()
@@ -631,19 +804,16 @@ class PisteSource(models.Model):
             if self.notify_odoo:
                 self.message_post(
                     body=markupsafe.Markup(
-                        f"<b>Impossible de contacter N8N</b><br/>"
-                        f"<code>{n8n_webhook_url}</code>"
+                        f"<b>Impossible de contacter N8N</b><br/><code>{n8n_webhook_url}</code>"
                     ),
                     message_type='notification', subtype_xmlid='mail.mt_note',
                 )
-            raise ValidationError(f"Impossible de contacter N8N (connexion refusée) — {n8n_webhook_url}")
+            raise ValidationError(f"Connexion N8N refusée — {n8n_webhook_url}")
 
         except requests.exceptions.Timeout:
             if self.notify_odoo:
                 self.message_post(
-                    body=markupsafe.Markup(
-                        "<b>Timeout N8N</b> — Le workflow n'a pas répondu dans les 15 secondes."
-                    ),
+                    body=markupsafe.Markup("<b>Timeout N8N</b> — Pas de réponse en 15s."),
                     message_type='notification', subtype_xmlid='mail.mt_note',
                 )
             raise ValidationError("Timeout : N8N n'a pas répondu à temps (15s).")
@@ -654,7 +824,7 @@ class PisteSource(models.Model):
                     body=markupsafe.Markup(f"<b>Erreur réseau</b> : {str(e)}"),
                     message_type='notification', subtype_xmlid='mail.mt_note',
                 )
-            raise ValidationError(f"Impossible de contacter N8N : {str(e)}")
+            raise ValidationError(f"Erreur réseau N8N : {str(e)}")
 
         except Exception as e:
             if self.notify_odoo:
@@ -665,24 +835,25 @@ class PisteSource(models.Model):
             raise ValidationError(f"Erreur inattendue : {str(e)}")
 
         finally:
-            self.sudo().write({'scrape_in_progress': False})
+            # 🔥 ARRÊTER LE SCRAPING (même en cas d'erreur)
+            self.sudo().write({'is_scraping': False, 'scrape_in_progress': False})
 
     # =========================================================================
-    # ACTIONS VUES
+    # ACTIONS SMART BUTTONS
     # =========================================================================
-    def name_get(self):
-        return [(rec.id, f"Veille – {rec.name}") for rec in self]
-
     def action_view_offers(self):
+        """Smart button pour voir les offres trouvées"""
         return {
             'type': 'ir.actions.act_window',
-            'name': f'Offres – {self.name}',
+            'name': f'Offres trouvées – {self.name}',
             'res_model': 'piste.offer',
             'view_mode': 'tree,form',
             'domain': [('source_id', '=', self.id)],
+            'context': {'default_source_id': self.id},
         }
 
     def action_view_crm_leads(self):
+        """Smart button pour voir les pistes (leads) créées"""
         self.ensure_one()
         return {
             'type': 'ir.actions.act_window',
@@ -692,3 +863,27 @@ class PisteSource(models.Model):
             'domain': [('piste_source_id', '=', self.id)],
             'context': {'default_piste_source_id': self.id, 'default_type': 'lead'},
         }
+
+    def action_view_crm_opportunities(self):
+        """Smart button pour voir les opportunités créées"""
+        self.ensure_one()
+        return {
+            'type': 'ir.actions.act_window',
+            'name': f'Opportunités – {self.name}',
+            'res_model': 'crm.lead',
+            'view_mode': 'tree,form,kanban',
+            'domain': [
+                ('piste_source_id', '=', self.id),
+                ('type', '=', 'opportunity'),
+            ],
+            'context': {
+                'default_piste_source_id': self.id,
+                'default_type': 'opportunity',
+            },
+        }
+
+    # =========================================================================
+    # MÉTHODES DE DISPLAY
+    # =========================================================================
+    def name_get(self):
+        return [(rec.id, f"Veille – {rec.name}") for rec in self]

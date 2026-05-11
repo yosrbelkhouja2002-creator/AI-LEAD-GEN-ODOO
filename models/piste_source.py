@@ -201,7 +201,7 @@ class PisteSource(models.Model):
         
         self.message_post(
             body=markupsafe.Markup(
-                f"<b>Mots-clés extraits par le LLM</b><br/>"
+                f"<b>Mots-clés extraits </b><br/>"
                 f"Phrase : <i>{self.search_phrase}</i><br/>"
                 f"Mots-clés proposés : <b>{', '.join(raw_keywords)}</b><br/>"
                 f"<i>Vérifiez et ajustez si besoin, puis lancez le scraping.</i>"
@@ -837,6 +837,72 @@ class PisteSource(models.Model):
         finally:
             # 🔥 ARRÊTER LE SCRAPING (même en cas d'erreur)
             self.sudo().write({'is_scraping': False, 'scrape_in_progress': False})
+
+    # =========================================================================
+    # CALLBACK N8N — MISE À JOUR APRÈS SCRAPING ASYNCHRONE
+    # Appelée par le contrôleur /api/piste/scrape_done quand N8N termine
+    # =========================================================================
+    def _handle_scrape_done(self, results):
+        """
+        results = {
+            'total_found':   int|None,
+            'filtered_out':  int|None,
+            'leads_created': int|None,
+        }
+        - Poste un message dans le chatter
+        - Envoie un email si notify_email est activé
+        - Remet is_scraping = False → le polling JS détecte et rafraîchit la vue
+        """
+        self.ensure_one()
+
+        # Sécurité : s'assurer que results est bien un dict
+        if not isinstance(results, dict):
+            results = {}
+
+        nb_offres   = results.get('total_found')
+        nb_filtrees = results.get('filtered_out')
+        nb_leads    = results.get('leads_created')
+        mots_cles   = ', '.join(self.keywords_required_ids.mapped('name'))
+
+        if self.notify_odoo:
+            self.message_post(
+                body=markupsafe.Markup(
+                    "<b>Scraping terminé</b><br/>"
+                    f"Offres trouvées : <b>{nb_offres if nb_offres is not None else 'N/A'}</b><br/>"
+                    f"Filtrées : <b>{nb_filtrees if nb_filtrees is not None else 'N/A'}</b><br/>"
+                    f"Leads créés : <b>{nb_leads if nb_leads is not None else 'N/A'}</b>"
+                ),
+                message_type='notification', subtype_xmlid='mail.mt_note',
+            )
+
+        if nb_leads == 0 and self.notify_odoo:
+            self.message_post(
+                body=markupsafe.Markup(
+                    f"<b>Aucun lead créé</b> pour les mots-clés : {mots_cles}<br/>"
+                    "Vérifiez vos critères ou élargissez votre recherche."
+                ),
+                message_type='notification', subtype_xmlid='mail.mt_note',
+            )
+
+        if self.notify_email and self.notify_email_ids:
+            emails = ','.join(self.notify_email_ids.mapped('email'))
+            self.env['mail.mail'].sudo().create({
+                'subject': f'[Veille] {self.name} – terminée',
+                'body_html': (
+                    f'<p>La veille <b>{self.name}</b> s\'est terminée.</p>'
+                    f'<p>Mots-clés : {mots_cles}</p>'
+                    f'<p>Résultats : {nb_offres} offres, {nb_leads} leads créés</p>'
+                ),
+                'email_to': emails,
+            }).send()
+
+        # RESET is_scraping — le polling JS détectera ce changement et rechargera la vue
+        self.sudo().write({'is_scraping': False, 'scrape_in_progress': False})
+
+        _logger.info(
+            "Scraping async terminé pour '%s' (ID %s) — %s offres, %s leads",
+            self.name, self.id, nb_offres, nb_leads
+        )
 
     # =========================================================================
     # ACTIONS SMART BUTTONS

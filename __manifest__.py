@@ -28,6 +28,12 @@
         'views/action_view_pertinence.xml',
     ],
 
+    'assets': {
+        'web.assets_backend': [
+            'crm_menu_override/static/src/js/piste_scrape_listener.js',
+        ],
+    },
+
     'installable': True,
     'auto_install': False,
 }

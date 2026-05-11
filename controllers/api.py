@@ -4,6 +4,7 @@
 # Fichier : controllers/api.py
 # Description : API REST pour la création de leads CRM depuis N8N
 #               avec création d'offres piste.offer et attachement PDF.
+#               + Callback de fin de scraping avec notification bus Odoo.
 # =============================================================================
 
 from odoo import http  # type: ignore
@@ -73,28 +74,6 @@ class CRMAPI(http.Controller):
         1. Une offre dans piste.offer (visible dans "Pistes trouvées")
         2. Un lead dans crm.lead (avec lien vers l'offre)
         Attache automatiquement le PDF si pdf_base64 est fourni.
-
-        JSON attendu :
-        {
-            "offers": [
-                {
-                    "name": "Titre de l'appel d'offre",
-                    "contact_name": "IRCEC",
-                    "email_from": "...",
-                    "piste_source_id": 101,
-                    "business_unit_id": 5,      ← optionnel
-                    "offre_id": 12,             ← optionnel
-                    "sub_offre_id": 45,         ← optionnel
-                    "url": "https://...",
-                    "description": "...",
-                    "website": "https://...",
-                    "budget": 50000,
-                    "publication_date": "2026-04-05",
-                    "pdf_base64": "JVBERi0...", ← optionnel
-                    "pdf_filename": "BOAMP.pdf" ← optionnel
-                }
-            ]
-        }
         """
         uid, error_response = self._authenticate_api_key()
         if error_response:
@@ -122,26 +101,23 @@ class CRMAPI(http.Controller):
 
                 try:
                     # ══════════════════════════════════════════════════════
-                    # 1. CRÉER L'OFFRE DANS piste.offer (DIFFÉRÉ)
+                    # 1. CRÉER L'OFFRE DANS piste.offer
                     # ══════════════════════════════════════════════════════
-                    
-                    # Récupérer et valider le source_id
                     piste_source_id = item.get('piste_source_id') or item.get('source_id')
-                    
+
                     if piste_source_id:
                         try:
                             source_id_int = int(piste_source_id)
                             source_exists = env['piste.source'].sudo().browse(source_id_int).exists()
                             if not source_exists:
-                                _logger.warning("⚠️ source_id=%s introuvable, création sans source", piste_source_id)
+                                _logger.warning("⚠️ source_id=%s introuvable", piste_source_id)
                                 piste_source_id = None
                             else:
                                 piste_source_id = source_id_int
                         except (ValueError, TypeError):
-                            _logger.warning("⚠️ source_id=%s invalide, création sans source", piste_source_id)
+                            _logger.warning("⚠️ source_id=%s invalide", piste_source_id)
                             piste_source_id = None
-                    
-                    # Préparer les valeurs de l'offre (lead_id sera ajouté après)
+
                     offer_vals = {
                         'name': item.get('name'),
                         'source_id': piste_source_id,
@@ -153,8 +129,7 @@ class CRMAPI(http.Controller):
                         'status': 'new',
                         'notes': item.get('notes') or '',
                     }
-                    
-                    # Vérifier si l'offre existe déjà
+
                     if piste_source_id:
                         existing_offer = env['piste.offer'].sudo().search([
                             ('name', '=', item.get('name')),
@@ -164,19 +139,17 @@ class CRMAPI(http.Controller):
                         existing_offer = env['piste.offer'].sudo().search([
                             ('name', '=', item.get('name'))
                         ], limit=1)
-                    
+
                     if existing_offer:
                         offer = existing_offer
                         _logger.info("✓ Offre existante : ID %s", offer.id)
                     else:
-                        # Créer l'offre sans lead_id pour l'instant
                         offer = env['piste.offer'].sudo().create(offer_vals)
                         _logger.info("✅ Offre créée : ID %s - %s", offer.id, offer.name)
 
                     # ══════════════════════════════════════════════════════
                     # 2. CRÉER LE CONTACT SI FOURNI
                     # ══════════════════════════════════════════════════════
-                    
                     contact_partner = None
                     if item.get('contact_name') or item.get('email_from'):
                         contact_vals = {
@@ -189,12 +162,11 @@ class CRMAPI(http.Controller):
                             'type': 'contact',
                         }
                         contact_partner = env['res.partner'].sudo().create(contact_vals)
-                        _logger.info("✅ Contact créé : ID %s - %s", contact_partner.id, contact_partner.name)
+                        _logger.info("✅ Contact créé : ID %s", contact_partner.id)
 
                     # ══════════════════════════════════════════════════════
                     # 3. CRÉER LE LEAD CRM
                     # ══════════════════════════════════════════════════════
-                    
                     lead_vals = {
                         'name': item.get('name'),
                         'type': 'lead',
@@ -224,65 +196,48 @@ class CRMAPI(http.Controller):
                         'date_deadline': item.get('date_deadline'),
                         'description': item.get('description'),
                         'Mode_de_livraison': item.get('Mode_de_livraison'),
-                         'piste_source_id': piste_source_id,
                         'piste_source_id': piste_source_id,
                     }
 
                     lead = env['crm.lead'].sudo().create(lead_vals)
-                    _logger.info("✅ Lead créé : ID %s - %s", lead.id, lead.name)
-                    
+                    _logger.info("✅ Lead créé : ID %s", lead.id)
+
                     # ══════════════════════════════════════════════════════
-                    # 4. LIER L'OFFRE AU LEAD (CORRIGÉ - SQL DIRECT)
+                    # 4. LIER L'OFFRE AU LEAD
                     # ══════════════════════════════════════════════════════
-                    
                     if offer and lead:
                         try:
-                            # Forcer le flush pour s'assurer que le lead a un ID valide
                             lead.flush_recordset()
-                            
-                            # Méthode 1: Utiliser write avec flush explicite
                             offer.sudo().write({'lead_id': lead.id})
-                            offer.flush_recordset()  # Force l'écriture en DB
-                            
-                            # Vérification par relecture directe en base
+                            offer.flush_recordset()
+
                             env.cr.execute(
-                                "SELECT lead_id FROM piste_offer WHERE id = %s", 
+                                "SELECT lead_id FROM piste_offer WHERE id = %s",
                                 (offer.id,)
                             )
                             result = env.cr.fetchone()
                             db_lead_id = result[0] if result else None
-                            
-                            if db_lead_id == lead.id:
-                                _logger.info("✅ Offre ID %s liée au Lead ID %s (vérifié en DB)", 
-                                            offer.id, lead.id)
-                            else:
-                                _logger.error("❌ Échec liaison: DB a lead_id=%s, attendu=%s", 
-                                             db_lead_id, lead.id)
-                                # Tentative avec SQL direct si write échoue
+
+                            if db_lead_id != lead.id:
                                 env.cr.execute(
                                     "UPDATE piste_offer SET lead_id = %s WHERE id = %s",
                                     (lead.id, offer.id)
                                 )
-                                _logger.info("✅ Liaison forcée par SQL direct: offre=%s, lead=%s", 
-                                            offer.id, lead.id)
-                                
+                                _logger.info("✅ Liaison forcée SQL: offre=%s, lead=%s",
+                                             offer.id, lead.id)
                         except Exception as link_error:
-                            _logger.error("❌ Erreur liaison offre-lead: %s", str(link_error))
-                            # Fallback SQL
+                            _logger.error("❌ Erreur liaison: %s", str(link_error))
                             try:
                                 env.cr.execute(
                                     "UPDATE piste_offer SET lead_id = %s WHERE id = %s",
                                     (lead.id, offer.id)
                                 )
-                                _logger.info("✅ Liaison de secours par SQL: offre=%s, lead=%s", 
-                                           offer.id, lead.id)
                             except Exception as sql_error:
                                 _logger.error("❌ Échec total liaison: %s", str(sql_error))
 
                     # ══════════════════════════════════════════════════════
-                    # 5. METTRE À JOUR PERTINENCE SI FOURNIE
+                    # 5. PERTINENCE
                     # ══════════════════════════════════════════════════════
-                    
                     pertinence = item.get('pertinence')
                     if pertinence:
                         mapping = [
@@ -304,12 +259,10 @@ class CRMAPI(http.Controller):
                                 })
 
                     # ══════════════════════════════════════════════════════
-                    # 6. ATTACHER LE PDF SI FOURNI
+                    # 6. ATTACHER LE PDF
                     # ══════════════════════════════════════════════════════
-                    
                     pdf_base64 = item.get('pdf_base64')
                     pdf_filename = item.get('pdf_filename', 'document.pdf')
-
                     pdf_attached = False
                     if pdf_base64 and pdf_base64 not in ('filesystem-v2', '', None):
                         try:
@@ -324,12 +277,8 @@ class CRMAPI(http.Controller):
                             pdf_attached = True
                             _logger.info("✅ PDF '%s' attaché au lead ID %s", pdf_filename, lead.id)
                         except Exception as pdf_error:
-                            _logger.warning("⚠️ Impossible d'attacher le PDF : %s", str(pdf_error))
+                            _logger.warning("⚠️ PDF non attaché : %s", str(pdf_error))
 
-                    # ══════════════════════════════════════════════════════
-                    # 7. PRÉPARER LA RÉPONSE
-                    # ══════════════════════════════════════════════════════
-                    
                     created_leads.append({
                         'lead_id': lead.id,
                         'offer_id': offer.id,
@@ -349,7 +298,7 @@ class CRMAPI(http.Controller):
 
                 except Exception as lead_error:
                     _logger.exception("❌ Erreur création lead/offre : %s", lead_error)
-                    continue  # Passe à l'offre suivante au lieu de tout arrêter
+                    continue
 
             return request.make_response(
                 json.dumps({
@@ -383,13 +332,6 @@ class CRMAPI(http.Controller):
         save_session=False
     )
     def attach_pdf(self, **kw):
-        """
-        Reçoit un PDF en multipart/form-data et l'attache au lead CRM.
-        Champs attendus :
-            - lead_id  : ID du lead CRM
-            - filename : nom du fichier PDF
-            - pdf_file : fichier binaire PDF
-        """
         uid, error_response = self._authenticate_api_key()
         if error_response:
             return error_response
@@ -416,7 +358,6 @@ class CRMAPI(http.Controller):
                     status=404
                 )
 
-            # Encode le fichier binaire en base64
             pdf_data = base64.b64encode(pdf_file.read()).decode('utf-8')
 
             attachment = env['ir.attachment'].sudo().create({
@@ -461,7 +402,6 @@ class CRMAPI(http.Controller):
         save_session=False
     )
     def get_leads(self, **kw):
-        """Retourne la liste complète des leads CRM avec leurs champs principaux."""
         uid, error_response = self._authenticate_api_key()
         if error_response:
             return error_response
@@ -512,4 +452,116 @@ class CRMAPI(http.Controller):
                 json.dumps({'success': False, 'error': str(e)}),
                 headers={'Content-Type': 'application/json'},
                 status=500
-            ) 
+            )
+
+    # =========================================================================
+    # POST /api/piste/scrape_done
+    # Callback N8N — signale la fin du scraping.
+    # Le polling JS côté client détecte is_scraping=False et rafraîchit la vue.
+    # =========================================================================
+    @http.route(
+        '/api/piste/scrape_done',
+        type='http',
+        auth='none',
+        methods=['POST'],
+        csrf=False,
+        save_session=False
+    )
+    def scrape_done(self, **kw):
+        """
+        Reçoit le callback de fin de scraping depuis N8N.
+
+        JSON attendu :
+        {
+            "source_id": 42,
+            "total_found": 25,
+            "filtered_out": 10,
+            "leads_created": 15
+        }
+        """
+        uid, error_response = self._authenticate_api_key()
+        if error_response:
+            return error_response
+
+        env = request.env(user=uid)
+
+        try:
+            # Parse robuste : gère le cas où le body est double-encodé
+            raw = request.httprequest.data or b'{}'
+            if isinstance(raw, bytes):
+                raw = raw.decode('utf-8', errors='replace')
+
+            _logger.info("scrape_done raw body reçu : %s", raw[:500])
+
+            data = json.loads(raw)
+            # Si data est encore une string (double encodage), re-parser
+            if isinstance(data, str):
+                _logger.warning("scrape_done : body double-encodé détecté, re-parsing")
+                data = json.loads(data)
+
+            # Dernier filet de sécurité
+            if not isinstance(data, dict):
+                return request.make_response(
+                    json.dumps({
+                        'success': False,
+                        'error': f'Body invalide — attendu objet JSON, reçu {type(data).__name__}'
+                    }),
+                    headers={'Content-Type': 'application/json'},
+                    status=400
+                )
+
+            source_id = data.get('source_id')
+
+            if not source_id:
+                return request.make_response(
+                    json.dumps({'success': False, 'error': 'source_id manquant'}),
+                    headers={'Content-Type': 'application/json'},
+                    status=400
+                )
+
+            source = env['piste.source'].sudo().browse(int(source_id))
+            if not source.exists():
+                return request.make_response(
+                    json.dumps({'success': False, 'error': f'Source {source_id} introuvable'}),
+                    headers={'Content-Type': 'application/json'},
+                    status=404
+                )
+
+            # Mise à jour du modèle : is_scraping=False + message chatter
+            results = {
+                'total_found':   data.get('total_found'),
+                'filtered_out':  data.get('filtered_out'),
+                'leads_created': data.get('leads_created'),
+            }
+            source._handle_scrape_done(results)
+
+            _logger.info(
+                "✅ scrape_done OK pour source ID %s — offres=%s, leads=%s",
+                source.id, results['total_found'], results['leads_created']
+            )
+
+            return request.make_response(
+                json.dumps({
+                    'success': True,
+                    'source_id': source.id,
+                    'message': 'Callback traité avec succès',
+                }),
+                headers={'Content-Type': 'application/json'},
+                status=200
+            )
+
+        except json.JSONDecodeError as e:
+            _logger.exception("❌ scrape_done : JSON invalide")
+            return request.make_response(
+                json.dumps({'success': False, 'error': f'JSON invalide : {str(e)}'}),
+                headers={'Content-Type': 'application/json'},
+                status=400
+            )
+
+        except Exception as e:
+            _logger.exception("❌ Erreur scrape_done")
+            return request.make_response(
+                json.dumps({'success': False, 'error': str(e)}),
+                headers={'Content-Type': 'application/json'},
+                status=500
+            )

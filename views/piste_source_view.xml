@@ -71,12 +71,12 @@
         <field name="name">piste.source.form</field>
         <field name="model">piste.source</field>
         <field name="arch" type="xml">
-            <form string="Veille commerciale">
+            <form string="Veille commerciale" js_class="piste_source_form">
 
                 <header>
                     <button name="action_run_scrape"
                             type="object"
-                            string="Lancer scraping N8N"
+                            string="Lancer scraping"
                             class="btn-primary"/>
                 </header>
 
@@ -240,7 +240,7 @@
                             </group>
                         </page>
 
-                        <page string="Information supplémentaire">
+                        <page string="Info supplémentaires">
                             <group>
                                 <group>
                                     <separator string="Notifications" colspan="2"/>

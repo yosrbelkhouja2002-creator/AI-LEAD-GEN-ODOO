@@ -26,6 +26,7 @@
         'views/crm_menu_override.xml',
         'views/crm_lead_pistes_view.xml',
         'views/action_view_pertinence.xml',
+        'views/piste_token_usage_view.xml',
     ],
 
     'assets': {

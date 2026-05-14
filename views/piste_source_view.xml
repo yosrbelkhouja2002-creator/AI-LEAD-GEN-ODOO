@@ -83,12 +83,43 @@
                 <sheet>
 
                     <!-- SMART BUTTON - PISTES TROUVÉES UNIQUEMENT -->
+                   <!-- =============================================================================
+     🔧 REMPLACE LA DIV oe_button_box ACTUELLE (ligne 86) PAR CECI
+     ============================================================================= -->
+
+                    <!-- SMART BUTTONS -->
                     <div class="oe_button_box" name="button_box">
+                        <!-- Champs invisibles requis par Odoo 17 (utilisés dans invisible="...") -->
+                        <field name="token_usage_count" invisible="1"/>
+                        <field name="offer_count" invisible="1"/>
+
+                        <!-- Pistes trouvées (CRM) -->
                         <button name="action_view_crm_leads"
                                 type="object"
                                 class="oe_stat_button"
                                 icon="fa-star">
                             <field name="crm_lead_count" widget="statinfo" string="Pistes trouvées"/>
+                        </button>
+
+                        <!-- Tokens LLM -->
+                        <button name="action_view_token_usage"
+                                type="object"
+                                class="oe_stat_button"
+                                icon="fa-microchip"
+                                invisible="token_usage_count == 0">
+                            <field name="total_tokens" widget="statinfo" string="Tokens LLM"/>
+                        </button>
+
+                        <!-- Coût USD -->
+                        <button name="action_view_token_usage"
+                                type="object"
+                                class="oe_stat_button"
+                                icon="fa-dollar"
+                                invisible="token_usage_count == 0">
+                            <div class="o_stat_info">
+                                <field name="total_cost_usd" class="o_stat_value"/>
+                                <span class="o_stat_text">Coût USD</span>
+                            </div>
                         </button>
                     </div>
 

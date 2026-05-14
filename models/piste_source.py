@@ -395,7 +395,60 @@ class PisteSource(models.Model):
         store=False
     )
     last_search_date = fields.Datetime(string="Dernière recherche")
+# =========================================================================
+    # CONSOMMATION TOKENS LLM (alimenté par N8N via /api/piste/token_usage)
+    # =========================================================================
+    token_usage_ids = fields.One2many(
+        'piste.token.usage', 'source_id',
+        string="Détail des appels LLM",
+    )
+    token_usage_count = fields.Integer(
+        string="Nb appels LLM",
+        compute='_compute_token_totals', store=True,
+    )
+    total_prompt_tokens = fields.Integer(
+        string="Tokens prompt",
+        compute='_compute_token_totals', store=True,
+    )
+    total_completion_tokens = fields.Integer(
+        string="Tokens completion",
+        compute='_compute_token_totals', store=True,
+    )
+    total_tokens = fields.Integer(
+        string="Total tokens",
+        compute='_compute_token_totals', store=True,
+    )
+    total_cost_usd = fields.Float(
+        string="Coût total (USD)",
+        digits=(10, 4),
+        compute='_compute_token_totals', store=True,
+    )
 
+    @api.depends(
+        'token_usage_ids.prompt_tokens',
+        'token_usage_ids.completion_tokens',
+        'token_usage_ids.cost_usd',
+    )
+    def _compute_token_totals(self):
+        for source in self:
+            usages = source.token_usage_ids
+            source.token_usage_count       = len(usages)
+            source.total_prompt_tokens     = sum(usages.mapped('prompt_tokens'))
+            source.total_completion_tokens = sum(usages.mapped('completion_tokens'))
+            source.total_tokens            = sum(usages.mapped('total_tokens'))
+            source.total_cost_usd          = sum(usages.mapped('cost_usd'))
+
+    def action_view_token_usage(self):
+        """Smart button — ouvre le détail des appels LLM."""
+        self.ensure_one()
+        return {
+            'type':      'ir.actions.act_window',
+            'name':      f"Consommation LLM — {self.name}",
+            'res_model': 'piste.token.usage',
+            'view_mode': 'tree,form,pivot,graph',
+            'domain':    [('source_id', '=', self.id)],
+            'context':   {'default_source_id': self.id},
+        }
     @api.depends('offer_ids')
     def _compute_offer_count(self):
         for source in self:
@@ -595,7 +648,7 @@ class PisteSource(models.Model):
             return
 
         # ── Préparation ──────────────────────────────────────────────────────
-        n8n_webhook_url = "http://localhost:5678/webhook-test/piste-run"
+        n8n_webhook_url = "http://localhost:5678/webhook/piste-run"
         mots_cles = ', '.join(self.keywords_required_ids.mapped('name'))
 
         if self.notify_odoo:

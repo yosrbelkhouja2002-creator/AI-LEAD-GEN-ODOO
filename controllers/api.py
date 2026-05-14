@@ -5,6 +5,7 @@
 # Description : API REST pour la création de leads CRM depuis N8N
 #               avec création d'offres piste.offer et attachement PDF.
 #               + Callback de fin de scraping avec notification bus Odoo.
+#               + Endpoint de reporting de tokens LLM consommés par N8N.
 # =============================================================================
 
 from odoo import http  # type: ignore
@@ -130,22 +131,61 @@ class CRMAPI(http.Controller):
                         'notes': item.get('notes') or '',
                     }
 
-                    if piste_source_id:
-                        existing_offer = env['piste.offer'].sudo().search([
-                            ('name', '=', item.get('name')),
-                            ('source_id', '=', piste_source_id)
-                        ], limit=1)
-                    else:
-                        existing_offer = env['piste.offer'].sudo().search([
-                            ('name', '=', item.get('name'))
-                        ], limit=1)
+                    # ─────────────────────────────────────────────────────────
+                    # 1.bis  DÉDUPLICATION — vérifier si l'offre existe déjà
+                    # ─────────────────────────────────────────────────────────
+                    _logger.info("🔍 Recherche doublon pour name=%s, source_id=%s",
+                                 item.get('name'), piste_source_id)
+                    try:
+                        if piste_source_id:
+                            existing_offer = env['piste.offer'].sudo().search([
+                                ('name', '=', item.get('name')),
+                                ('source_id', '=', piste_source_id)
+                            ], limit=1)
+                        else:
+                            existing_offer = env['piste.offer'].sudo().search([
+                                ('name', '=', item.get('name'))
+                            ], limit=1)
+                        _logger.info("🔍 Doublon trouvé ? %s", bool(existing_offer))
+                    except Exception as dedup_search_error:
+                        _logger.exception("❌ Erreur recherche doublon: %s", dedup_search_error)
+                        existing_offer = False
 
+                    # CAS 1 : Offre existe ET a déjà un lead → ON SKIP
+                    try:
+                        has_lead = bool(existing_offer and existing_offer.lead_id)
+                    except Exception as e:
+                        _logger.warning("⚠️  Lecture lead_id impossible: %s", e)
+                        has_lead = False
+
+                    if existing_offer and has_lead:
+                        _logger.info(
+                            "⏭️  SKIP : offre déjà traitée — offer_id=%s, lead_id=%s, name=%s",
+                            existing_offer.id, existing_offer.lead_id.id, item.get('name')
+                        )
+                        created_leads.append({
+                            'lead_id':         existing_offer.lead_id.id,
+                            'offer_id':        existing_offer.id,
+                            'name':            existing_offer.name,
+                            'piste_source_id': piste_source_id,
+                            'pdf_attached':    False,
+                            'skipped':         True,
+                            'reason':          'already_exists',
+                        })
+                        continue  # passe à l'offre suivante
+
+                    # CAS 2 : Offre existe mais SANS lead → on réutilise
                     if existing_offer:
                         offer = existing_offer
-                        _logger.info("✓ Offre existante : ID %s", offer.id)
+                        _logger.info("✓ Offre existante (sans lead) : ID %s", offer.id)
+                    # CAS 3 : Offre n'existe pas → on la crée
                     else:
-                        offer = env['piste.offer'].sudo().create(offer_vals)
-                        _logger.info("✅ Offre créée : ID %s - %s", offer.id, offer.name)
+                        try:
+                            offer = env['piste.offer'].sudo().create(offer_vals)
+                            _logger.info("✅ Offre créée : ID %s - %s", offer.id, offer.name)
+                        except Exception as create_err:
+                            _logger.exception("❌ Erreur création offer: %s", create_err)
+                            raise
 
                     # ══════════════════════════════════════════════════════
                     # 2. CRÉER LE CONTACT SI FOURNI
@@ -565,3 +605,104 @@ class CRMAPI(http.Controller):
                 headers={'Content-Type': 'application/json'},
                 status=500
             )
+
+    # =========================================================================
+    # POST /api/piste/token_usage
+    # Reçoit depuis N8N les tokens consommés par UN ou PLUSIEURS appels LLM.
+    # Alimente la table piste.token.usage utilisée pour afficher les totaux
+    # sur la fiche piste.source (smart buttons Tokens LLM / Coût USD).
+    # =========================================================================
+    @http.route(
+        '/api/piste/token_usage',
+        type='http',
+        auth='none',
+        methods=['POST'],
+        csrf=False,
+        save_session=False
+    )
+    def report_token_usage(self, **kw):
+        """
+        Payload single (1 appel LLM) :
+        {
+            "source_id": 42,
+            "execution_id": "abc-123",
+            "workflow_name": "Boamp",
+            "node_name": "Basic LLM Chain3",
+            "model": "gpt-4.1-mini",
+            "provider": "openai",
+            "prompt_tokens": 1234,
+            "completion_tokens": 567
+        }
+
+        Payload batch (plusieurs appels en une fois) :
+        { "items": [ {...}, {...}, ... ] }
+        """
+        uid, error_response = self._authenticate_api_key()
+        if error_response:
+            return error_response
+
+        # Parse JSON
+        try:
+            raw = request.httprequest.get_data(as_text=True)
+            body = json.loads(raw) if raw else {}
+        except Exception as e:
+            return request.make_response(
+                json.dumps({'success': False, 'error': f'JSON invalide : {e}'}),
+                headers={'Content-Type': 'application/json'},
+                status=400
+            )
+
+        # Mode batch ou single
+        items = body.get('items') if isinstance(body, dict) and 'items' in body else [body]
+        if not items:
+            return request.make_response(
+                json.dumps({'success': False, 'error': 'Aucun item'}),
+                headers={'Content-Type': 'application/json'},
+                status=400
+            )
+
+        env = request.env(user=uid)
+        Usage = env['piste.token.usage'].sudo()
+        Source = env['piste.source'].sudo()
+        created_ids = []
+        errors = []
+
+        for idx, it in enumerate(items):
+            try:
+                source_id = int(it.get('source_id') or 0)
+                if not source_id:
+                    errors.append({'idx': idx, 'error': 'source_id manquant'})
+                    continue
+                if not Source.browse(source_id).exists():
+                    errors.append({'idx': idx, 'error': f'source_id {source_id} introuvable'})
+                    continue
+
+                rec = Usage.create({
+                    'source_id':         source_id,
+                    'execution_id':      it.get('execution_id') or '',
+                    'workflow_name':     it.get('workflow_name') or '',
+                    'node_name':         it.get('node_name') or '',
+                    'model':             (it.get('model') or '').lower(),
+                    'provider':          it.get('provider') or 'other',
+                    'prompt_tokens':     int(it.get('prompt_tokens') or 0),
+                    'completion_tokens': int(it.get('completion_tokens') or 0),
+                })
+                created_ids.append(rec.id)
+                _logger.info(
+                    "✅ Token usage enregistré : source=%s wf=%s node=%s p=%s c=%s",
+                    source_id, it.get('workflow_name'), it.get('node_name'),
+                    it.get('prompt_tokens'), it.get('completion_tokens'),
+                )
+            except Exception as e:
+                _logger.exception("❌ Erreur token_usage idx=%s", idx)
+                errors.append({'idx': idx, 'error': str(e)})
+
+        return request.make_response(
+            json.dumps({
+                'success': len(errors) == 0,
+                'created': created_ids,
+                'errors':  errors,
+            }),
+            headers={'Content-Type': 'application/json'},
+            status=200 if not errors else 207
+        )

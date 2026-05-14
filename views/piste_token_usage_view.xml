@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<odoo>
+
+    <!-- VUE TREE -->
+    <record id="view_piste_token_usage_tree" model="ir.ui.view">
+        <field name="name">piste.token.usage.tree</field>
+        <field name="model">piste.token.usage</field>
+        <field name="arch" type="xml">
+            <tree string="Consommation tokens LLM" create="false" edit="false">
+                <field name="create_date" string="Date"/>
+                <field name="source_id"/>
+                <field name="workflow_name"/>
+                <field name="node_name"/>
+                <field name="model"/>
+                <field name="provider"/>
+                <field name="prompt_tokens" sum="Total prompt"/>
+                <field name="completion_tokens" sum="Total completion"/>
+                <field name="total_tokens" sum="Total tokens"/>
+                <field name="cost_usd" sum="Coût total"/>
+            </tree>
+        </field>
+    </record>
+
+    <!-- VUE FORM -->
+    <record id="view_piste_token_usage_form" model="ir.ui.view">
+        <field name="name">piste.token.usage.form</field>
+        <field name="model">piste.token.usage</field>
+        <field name="arch" type="xml">
+            <form string="Appel LLM" create="false" edit="false">
+                <sheet>
+                    <group>
+                        <group string="Contexte">
+                            <field name="source_id"/>
+                            <field name="execution_id"/>
+                            <field name="workflow_name"/>
+                            <field name="node_name"/>
+                            <field name="create_date" string="Date"/>
+                        </group>
+                        <group string="Modèle et tokens">
+                            <field name="model"/>
+                            <field name="provider"/>
+                            <field name="prompt_tokens"/>
+                            <field name="completion_tokens"/>
+                            <field name="total_tokens"/>
+                            <field name="cost_usd"/>
+                        </group>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <!-- VUE PIVOT -->
+    <record id="view_piste_token_usage_pivot" model="ir.ui.view">
+        <field name="name">piste.token.usage.pivot</field>
+        <field name="model">piste.token.usage</field>
+        <field name="arch" type="xml">
+            <pivot string="Consommation tokens">
+                <field name="workflow_name" type="row"/>
+                <field name="model" type="col"/>
+                <field name="total_tokens" type="measure"/>
+                <field name="cost_usd" type="measure"/>
+            </pivot>
+        </field>
+    </record>
+
+    <!-- VUE SEARCH -->
+    <record id="view_piste_token_usage_search" model="ir.ui.view">
+        <field name="name">piste.token.usage.search</field>
+        <field name="model">piste.token.usage</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="source_id"/>
+                <field name="workflow_name"/>
+                <field name="model"/>
+                <filter name="filter_openai" string="OpenAI"
+                        domain="[('provider', '=', 'openai')]"/>
+                <filter name="filter_google" string="Google"
+                        domain="[('provider', '=', 'google')]"/>
+                <group expand="0" string="Grouper par">
+                    <filter name="group_source" string="Recherche"
+                            context="{'group_by': 'source_id'}"/>
+                    <filter name="group_workflow" string="Workflow"
+                            context="{'group_by': 'workflow_name'}"/>
+                    <filter name="group_model" string="Modèle"
+                            context="{'group_by': 'model'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+</odoo>

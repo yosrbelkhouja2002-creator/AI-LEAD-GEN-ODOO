@@ -606,103 +606,160 @@ class CRMAPI(http.Controller):
                 status=500
             )
 
-    # =========================================================================
-    # POST /api/piste/token_usage
-    # Reçoit depuis N8N les tokens consommés par UN ou PLUSIEURS appels LLM.
-    # Alimente la table piste.token.usage utilisée pour afficher les totaux
-    # sur la fiche piste.source (smart buttons Tokens LLM / Coût USD).
-    # =========================================================================
+   # ============================================================================
+# PATCH À COLLER dans controllers/api.py
+# À la fin de la classe CRMAPI (juste avant la dernière accolade fermante).
+#
+# ✅ Adapté à TON modèle piste.token.usage :
+#    - source_id (Many2one piste.source)
+#    - execution_id, workflow_name, node_name, model, provider
+#    - prompt_tokens, completion_tokens
+# ============================================================================
+
     @http.route(
-        '/api/piste/token_usage',
+        '/api/crm/lead/add_tokens',
         type='http',
         auth='none',
         methods=['POST'],
         csrf=False,
         save_session=False
     )
-    def report_token_usage(self, **kw):
+    def add_tokens(self, **kw):
         """
-        Payload single (1 appel LLM) :
+        Endpoint appelé par n8n APRÈS la fin du workflow principal.
+        
+        Body attendu :
         {
-            "source_id": 42,
-            "execution_id": "abc-123",
-            "workflow_name": "Boamp",
-            "node_name": "Basic LLM Chain3",
-            "model": "gpt-4.1-mini",
-            "provider": "openai",
-            "prompt_tokens": 1234,
-            "completion_tokens": 567
+            "execution_id": "20546",
+            "source_id": 213,                    # ID piste.source de la veille
+            "token_usage_list": [
+                {
+                    "node_label": "OpenAI Chat Model",   # → mappé sur node_name
+                    "model_name": "gpt-4.1-mini",         # → mappé sur model
+                    "provider": "openai",
+                    "prompt_tokens": 4364,
+                    "completion_tokens": 193,
+                    "workflow_name": "Boamp"
+                },
+                ...
+            ]
         }
-
-        Payload batch (plusieurs appels en une fois) :
-        { "items": [ {...}, {...}, ... ] }
         """
+        # 1. Auth
         uid, error_response = self._authenticate_api_key()
         if error_response:
             return error_response
 
-        # Parse JSON
+        # 2. Body
         try:
-            raw = request.httprequest.get_data(as_text=True)
-            body = json.loads(raw) if raw else {}
+            raw = request.httprequest.get_data(as_text=True) or '{}'
+            data = json.loads(raw)
         except Exception as e:
             return request.make_response(
-                json.dumps({'success': False, 'error': f'JSON invalide : {e}'}),
+                json.dumps({'success': False, 'error': f'JSON invalide: {e}'}),
                 headers={'Content-Type': 'application/json'},
                 status=400
             )
 
-        # Mode batch ou single
-        items = body.get('items') if isinstance(body, dict) and 'items' in body else [body]
-        if not items:
+        # 3. Validation
+        execution_id = str(data.get('execution_id') or '')
+        source_id    = data.get('source_id')
+        token_list   = data.get('token_usage_list') or []
+
+        if not source_id:
             return request.make_response(
-                json.dumps({'success': False, 'error': 'Aucun item'}),
+                json.dumps({'success': False, 'error': 'source_id manquant'}),
+                headers={'Content-Type': 'application/json'},
+                status=400
+            )
+
+        try:
+            source_id = int(source_id)
+        except (TypeError, ValueError):
+            return request.make_response(
+                json.dumps({'success': False, 'error': 'source_id doit être un entier'}),
+                headers={'Content-Type': 'application/json'},
+                status=400
+            )
+
+        if not isinstance(token_list, list) or len(token_list) == 0:
+            return request.make_response(
+                json.dumps({'success': False, 'error': 'token_usage_list manquant ou vide'}),
                 headers={'Content-Type': 'application/json'},
                 status=400
             )
 
         env = request.env(user=uid)
-        Usage = env['piste.token.usage'].sudo()
-        Source = env['piste.source'].sudo()
-        created_ids = []
+
+        # 4. Vérifier que la veille existe
+        source = env['piste.source'].sudo().browse(source_id)
+        if not source.exists():
+            return request.make_response(
+                json.dumps({'success': False, 'error': f'piste.source #{source_id} introuvable'}),
+                headers={'Content-Type': 'application/json'},
+                status=404
+            )
+
+        # 5. Détection du provider (openai/google/other) selon le model_name
+        def detect_provider(model_name):
+            if not model_name:
+                return 'other'
+            m = model_name.lower()
+            if m.startswith(('gpt-', 'o1', 'o3', 'text-')):
+                return 'openai'
+            if m.startswith('gemini'):
+                return 'google'
+            return 'other'
+
+        # 6. Création des lignes
+        created_count = 0
         errors = []
 
-        for idx, it in enumerate(items):
+        for tk in token_list:
+            if not isinstance(tk, dict):
+                continue
             try:
-                source_id = int(it.get('source_id') or 0)
-                if not source_id:
-                    errors.append({'idx': idx, 'error': 'source_id manquant'})
-                    continue
-                if not Source.browse(source_id).exists():
-                    errors.append({'idx': idx, 'error': f'source_id {source_id} introuvable'})
+                prompt_t     = int(tk.get('prompt_tokens')     or 0)
+                completion_t = int(tk.get('completion_tokens') or 0)
+                if prompt_t == 0 and completion_t == 0:
                     continue
 
-                rec = Usage.create({
-                    'source_id':         source_id,
-                    'execution_id':      it.get('execution_id') or '',
-                    'workflow_name':     it.get('workflow_name') or '',
-                    'node_name':         it.get('node_name') or '',
-                    'model':             (it.get('model') or '').lower(),
-                    'provider':          it.get('provider') or 'other',
-                    'prompt_tokens':     int(it.get('prompt_tokens') or 0),
-                    'completion_tokens': int(it.get('completion_tokens') or 0),
+                model_name = (tk.get('model_name') or tk.get('model') or 'unknown').strip()
+                
+                # Provider : si fourni utilise, sinon détecte
+                provider = (tk.get('provider') or '').strip().lower()
+                if provider not in ('openai', 'google', 'other'):
+                    provider = detect_provider(model_name)
+
+                env['piste.token.usage'].sudo().create({
+                    'source_id':         source.id,
+                    'execution_id':      execution_id or False,
+                    'workflow_name':     (tk.get('workflow_name') or '').strip() or False,
+                    'node_name':         (tk.get('node_label') or tk.get('node_name') or '').strip() or False,
+                    'model':             model_name,
+                    'provider':          provider,
+                    'prompt_tokens':     prompt_t,
+                    'completion_tokens': completion_t,
                 })
-                created_ids.append(rec.id)
-                _logger.info(
-                    "✅ Token usage enregistré : source=%s wf=%s node=%s p=%s c=%s",
-                    source_id, it.get('workflow_name'), it.get('node_name'),
-                    it.get('prompt_tokens'), it.get('completion_tokens'),
-                )
+                created_count += 1
             except Exception as e:
-                _logger.exception("❌ Erreur token_usage idx=%s", idx)
-                errors.append({'idx': idx, 'error': str(e)})
+                err_msg = f"node {tk.get('node_label', '?')} : {str(e)}"
+                _logger.warning("add_tokens: %s", err_msg)
+                errors.append(err_msg)
+
+        _logger.info(
+            "📊 add_tokens: %s ligne(s) créée(s) pour veille %s exec %s",
+            created_count, source_id, execution_id
+        )
 
         return request.make_response(
             json.dumps({
-                'success': len(errors) == 0,
-                'created': created_ids,
-                'errors':  errors,
+                'success':       True,
+                'created_count': created_count,
+                'source_id':     source_id,
+                'execution_id':  execution_id,
+                'errors':        errors,
             }),
             headers={'Content-Type': 'application/json'},
-            status=200 if not errors else 207
+            status=200
         )
